@@ -25,6 +25,13 @@ ENTITY_DESCRIPTIONS: tuple[EnergiemanagerBinarySensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("battery_discharge_lock_active"),
     ),
     EnergiemanagerBinarySensorEntityDescription(
+        key="battery_flap_lock_active",
+        translation_key="battery_flap_lock_active",
+        device_class=BinarySensorDeviceClass.LOCK,
+        value_fn=lambda data: data.get("battery_flap_lock_active"),
+        attr_fn=lambda data: {"locked_until": data.get("battery_flap_lock_until")},
+    ),
+    EnergiemanagerBinarySensorEntityDescription(
         key="ac_buffer_active",
         translation_key="ac_buffer_active",
         device_class=BinarySensorDeviceClass.RUNNING,

@@ -378,3 +378,32 @@ async def test_battery_anti_flapping_lock_and_recovery(
     await hass.async_block_till_done()
     assert coordinator._battery_flap_lock_until is None  # noqa: SLF001
     assert coordinator._battery_target_mode == "charge"  # noqa: SLF001
+
+
+async def test_battery_flap_lock_binary_sensor_and_per_category_traces(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Anti-flapping lock binary sensor reflects coordinator state and traces stay isolated per category."""
+    coordinator = init_integration.runtime_data.coordinator
+
+    flap_sensor = "binary_sensor.energiemanager_battery_anti_flapping_lock_active"
+    state = hass.states.get(flap_sensor)
+    assert state is not None
+    assert state.state == "off"
+
+    # Per-category trace retention: 60 EV traces must not evict battery traces
+    coordinator.action_tracing_enabled = True
+    coordinator.clear_traces()
+    for i in range(5):
+        coordinator.record_trace(category="battery", action=f"bat-{i}", reason="test")
+    for i in range(60):
+        coordinator.record_trace(category="ev", action=f"ev-{i}", reason="test")
+
+    traces = coordinator._recent_traces  # noqa: SLF001
+    bat_traces = [t for t in traces if t["category"] == "battery"]
+    ev_traces = [t for t in traces if t["category"] == "ev"]
+    assert len(bat_traces) == 5
+    assert len(ev_traces) == 50
+    assert ev_traces[0]["action"] == "ev-10"
+    assert ev_traces[-1]["action"] == "ev-59"

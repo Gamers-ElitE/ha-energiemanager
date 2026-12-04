@@ -162,6 +162,9 @@
       "battery_discharge_lock_active": {
         "name": "Battery discharge lock active"
       },
+      "battery_flap_lock_active": {
+        "name": "Battery anti-flapping lock active"
+      },
       "ac_buffer_active": {
         "name": "Thermal AC buffer active"
       },

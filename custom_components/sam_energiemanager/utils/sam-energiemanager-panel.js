@@ -1418,6 +1418,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
       ac_auto_heat_enabled: ['switch.energiemanager_ac_auto_start_heating_when_off', 'switch.sam_energiemanager_ac_auto_heat_enabled'],
       dhw_enabled: ['switch.energiemanager_hot_water_heat_pump_auto_control', 'switch.sam_energiemanager_dhw_enabled'],
       battery_discharge_lock_active: ['binary_sensor.energiemanager_battery_discharge_lock_active'],
+      battery_flap_lock_active: ['binary_sensor.energiemanager_battery_anti_flapping_lock_active', 'binary_sensor.energiemanager_battery_flap_lock_active'],
       ac_buffer_active: ['binary_sensor.energiemanager_thermal_ac_buffer_active'],
       dhw_active: ['binary_sensor.energiemanager_hot_water_heat_pump_active'],
       ev_session_active: ['binary_sensor.energiemanager_ev_charging_session_active'],
@@ -1666,6 +1667,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
     const evAmps = this._num('ev_target_current', 0);
     const acActive = this._bool('ac_buffer_active');
     const batLock = this._bool('battery_discharge_lock_active');
+    const batFlapLock = this._bool('battery_flap_lock_active');
 
     let statusLabel = 'Bereit · Nulleinspeisung';
     let statusDotPulse = false;
@@ -1675,6 +1677,8 @@ class SamEnergiemanagerPanel extends HTMLElement {
     } else if (acActive) {
       statusLabel = 'Klimapuffer aktiv';
       statusDotPulse = true;
+    } else if (batFlapLock) {
+      statusLabel = 'Pendelschutz aktiv';
     } else if (batLock) {
       statusLabel = 'Akku-Schutz aktiv';
     }
@@ -1855,6 +1859,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
     const acMaxOutdoor = this._num('ac_auto_heat_max_outdoor_temp', 11.0);
     const acActive = this._bool('ac_buffer_active');
     const batLock = this._bool('battery_discharge_lock_active');
+    const batFlapLock = this._bool('battery_flap_lock_active');
     const sessionActive = this._bool('ev_session_active');
 
     const acStateObj = this._stateObj('ac_buffer_active');
@@ -1963,6 +1968,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
             <span class="em-badge ${batLock ? 'em-badge-warn' : 'em-badge-ok'}">
               ${batLock ? '🔒 Anker Entladesperre aktiv' : '🔓 Anker Entladung frei'}
             </span>
+            ${batFlapLock ? '<span class="em-badge em-badge-warn">🛡️ Pendelschutz aktiv (0 W)</span>' : ''}
             <span class="em-badge ${dhwActive ? 'em-badge-warn' : 'em-badge-muted'}">
               ${dhwActive ? `🚿 Warmwasser heizt (${waterTemp != null ? `${_fmtNum(waterTemp, 0)} °C` : 'WP'})` : '🚿 Warmwasser bereit'}
             </span>
@@ -2035,7 +2041,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
           <!-- Bottom Row: 4 Priority Consumer Nodes -->
           <div class="em-flow-consumers">
             <!-- Node 1: Anker Solarbank -->
-            <div class="em-flow-node ${batFlowActive ? 'active-battery' : ''} ${batLock ? 'locked-battery' : ''}">
+            <div class="em-flow-node ${batFlowActive ? 'active-battery' : ''} ${batLock || batFlapLock ? 'locked-battery' : ''}">
               <div class="em-node-head">
                 <span class="em-node-title">🔋 Anker Solarbank</span>
                 <span class="em-prio-tag">Prio 2</span>
@@ -2058,6 +2064,7 @@ class SamEnergiemanagerPanel extends HTMLElement {
                 <span class="em-pill ${batLock ? 'warn' : 'ok'}">
                   ${batLock ? '🔒 Entladesperre aktiv' : '🔓 Entladung frei'}
                 </span>
+                ${batFlapLock ? '<span class="em-pill warn">🛡️ Pendelschutz aktiv</span>' : ''}
                 <span class="em-pill ${batCharging ? 'info' : batDischarging ? 'ok' : ''}">
                   ${batCharging ? '⚡ Lädt Überschuss' : batDischarging ? '🔋 Stützt Netzbezug' : 'Standby (0 W)'}
                 </span>

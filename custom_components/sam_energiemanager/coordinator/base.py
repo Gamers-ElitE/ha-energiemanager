@@ -84,7 +84,7 @@ from custom_components.sam_energiemanager.const import (
     EV_VOLTAGE,
     EVENT_SESSION_COMPLETED,
     LOGGER,
-    MAX_ACTION_TRACES,
+    MAX_ACTION_TRACES_PER_CATEGORY,
     PRIORITY_DHW_AC_EV,
     PRIORITY_DHW_EV_AC,
     PRIORITY_EV_AC_DHW,
@@ -565,6 +565,11 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
             "battery_target_mode": self._battery_target_mode,
             "battery_flap_lock_active": (
                 self._battery_flap_lock_until is not None and now_utc < self._battery_flap_lock_until
+            ),
+            "battery_flap_lock_until": (
+                self._battery_flap_lock_until.isoformat()
+                if self._battery_flap_lock_until is not None and now_utc < self._battery_flap_lock_until
+                else None
             ),
             "ac_buffer_enabled": self.ac_buffer_enabled,
             "ac_auto_heat_enabled": self.ac_auto_heat_enabled,
@@ -1954,8 +1959,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
             "details": details or {},
         }
         self._recent_traces.append(trace_entry)
-        if len(self._recent_traces) > MAX_ACTION_TRACES:
-            self._recent_traces.pop(0)
+        cat_indices = [idx for idx, entry in enumerate(self._recent_traces) if entry.get("category") == category]
+        if len(cat_indices) > MAX_ACTION_TRACES_PER_CATEGORY:
+            self._recent_traces.pop(cat_indices[0])
 
         LOGGER.info(
             "[Trace][%s] %s%s -> %s (Grund: %s)",

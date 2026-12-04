@@ -4,6 +4,9 @@
       "battery_discharge_lock_active": {
         "default": "mdi:battery-lock"
       },
+      "battery_flap_lock_active": {
+        "default": "mdi:battery-alert-variant-outline"
+      },
       "ac_buffer_active": {
         "default": "mdi:snowflake-thermometer"
       },
