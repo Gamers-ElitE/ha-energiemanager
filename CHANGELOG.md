@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.5](https://github.com/Gamers-ElitE/ha-energiemanager/compare/v0.1.4...v0.1.5) (2026-12-04)
+
+
+### Features
+
+* add integration brand icons ([ed1dcee](https://github.com/Gamers-ElitE/ha-energiemanager/commit/ed1dceebe342da884b7c24039808c41c32ca1f0e))
+* retain traces per category and expose battery anti-flapping lock in ui ([add30a2](https://github.com/Gamers-ElitE/ha-energiemanager/commit/add30a23cd511d75b186ef271589fbb6e70be977))
+
+
+### Bug Fixes
+
+* stabilize battery regulation with hysteresis and anti-flapping lock ([dd53040](https://github.com/Gamers-ElitE/ha-energiemanager/commit/dd5304042e5f4ed1e3e04d6a6f81c4517488938e))
+
 ## [0.1.4](https://github.com/Gamers-ElitE/ha-energiemanager/compare/v0.1.3...v0.1.4) (2026-11-15)
 
 
