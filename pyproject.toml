@@ -41,7 +41,9 @@ log_date_format = "%Y-%m-%d %H:%M:%S"
 asyncio_debug = true
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-ra -q --strict-markers"
+# Home Assistant installs its httpx alias before respx loads, which the respx plugin would pre-empt on some releases.
+addopts = "-ra -q --strict-markers -p no:respx"
+timeout = 10
 markers = [
     "unit: Unit tests (fast, no external dependencies)",
     "integration: Integration tests (may use coordinator/time service)",
@@ -54,6 +56,9 @@ filterwarnings = [
     # never from this integration, so they would only mask Core's upstream work.
     "ignore:Setting custom ClientSession\\..* attribute is discouraged:DeprecationWarning",
     "ignore:Inheritance class .* from web\\.Application is discouraged:DeprecationWarning",
+    # backoff, pinned by Core through aiogithubapi for the frontend, calls a helper Python 3.14 deprecates; it fires
+    # on import of homeassistant.components.frontend, before any test runs.
+    "ignore:'asyncio\\.iscoroutinefunction' is deprecated:DeprecationWarning:backoff\\._decorator",
 ]
 
 [tool.coverage.run]
