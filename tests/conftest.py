@@ -1,7 +1,7 @@
 """Shared fixtures for the sam_energiemanager tests."""
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.sam_energiemanager.const import (
     CONF_BATTERY_DISCHARGE_LOCK_SWITCH,
@@ -19,11 +19,6 @@ from custom_components.sam_energiemanager.const import (
     DOMAIN,
 )
 from homeassistant.core import HomeAssistant
-
-
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
-    """Load custom integrations in every test."""
 
 
 @pytest.fixture

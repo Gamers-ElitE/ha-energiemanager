@@ -1,6 +1,6 @@
 """Tests for Home Assistant 2026.8+ config-entry-scoped device ownership."""
 
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.sam_energiemanager.const import CONF_GRID_POWER_SENSOR, DOMAIN
 from homeassistant.config_entries import ConfigEntryState
