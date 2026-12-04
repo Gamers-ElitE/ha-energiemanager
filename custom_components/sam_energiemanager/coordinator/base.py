@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from custom_components.sam_energiemanager.const import (
@@ -14,10 +14,15 @@ from custom_components.sam_energiemanager.const import (
     AC_BUFFER_TEMP_OFFSET,
     BATTERY_CONTROL_DEADBAND,
     BATTERY_CONTROL_FINE_TUNE_SECONDS,
+    BATTERY_CONTROL_FLAP_LOCK_SECONDS,
+    BATTERY_CONTROL_FLAP_MAX_SWITCHES,
+    BATTERY_CONTROL_FLAP_WINDOW_SECONDS,
     BATTERY_CONTROL_MIN_CHANGE,
     BATTERY_CONTROL_MIN_POWER,
+    BATTERY_CONTROL_MODE_SWITCH_COOLDOWN_SECONDS,
     BATTERY_CONTROL_PUFFER_CHARGE,
     BATTERY_CONTROL_PUFFER_DISCHARGE,
+    BATTERY_CONTROL_STOP_POWER,
     BATTERY_DEFAULT_MAX_CHARGE,
     BATTERY_DEFAULT_MAX_DISCHARGE,
     BATTERY_DEFAULT_MAX_SOC,
@@ -154,6 +159,10 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         self._battery_lock_active: bool = False
         self._battery_low_power_since: datetime | None = None
         self._last_battery_adjustment: datetime | None = None
+        self._last_battery_active_mode: str | None = None
+        self._last_battery_mode_switch: datetime | None = None
+        self._battery_mode_switch_timestamps: list[datetime] = []
+        self._battery_flap_lock_until: datetime | None = None
         self._battery_target_power: float = 0.0
         self._battery_target_mode: str = "stop"
         self._ev_low_surplus_since: datetime | None = None
@@ -246,10 +255,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         if charge_w is not None or discharge_w is not None:
             c_abs = abs(charge_w or 0.0)
             d_abs = abs(discharge_w or 0.0)
-            if c_abs > 10.0:
-                return -c_abs
-            if d_abs > 10.0:
-                return d_abs
+            net_power = d_abs - c_abs
+            if abs(net_power) > 10.0:
+                return net_power
             return 0.0
         for candidate in (
             "sensor.energy_battery_anker_solix_solarbank_max_ac_345_batterieentladeleistung_anker_solix_solarbank_max_ac_345_batterieladeleistung_net_power",
@@ -401,7 +409,12 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         if self.master_control_enabled:
             await self._async_sync_battery_lock(ev_power=ev_power)
             if self.battery_control_enabled:
-                await self._async_update_battery_power(now_utc=now_utc, grid_raw=grid_raw, battery_soc=battery_soc)
+                await self._async_update_battery_power(
+                    now_utc=now_utc,
+                    grid_raw=grid_raw,
+                    grid_control=grid_10s_mean,
+                    battery_soc=battery_soc,
+                )
 
         # Pre-read hot water state for priority determination
         water_temp = self._read_water_temperature()
@@ -550,6 +563,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
             "battery_control_enabled": self.battery_control_enabled,
             "battery_target_power": self._battery_target_power,
             "battery_target_mode": self._battery_target_mode,
+            "battery_flap_lock_active": (
+                self._battery_flap_lock_until is not None and now_utc < self._battery_flap_lock_until
+            ),
             "ac_buffer_enabled": self.ac_buffer_enabled,
             "ac_auto_heat_enabled": self.ac_auto_heat_enabled,
             "ac_buffer_active": self._ac_buffer_active,
@@ -1303,12 +1319,86 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
 
         return None
 
+    async def _async_stop_battery_power(
+        self,
+        power_control_entity: str,
+        *,
+        cur_set: float,
+        now_utc: datetime,
+    ) -> None:
+        """Command the battery power number to 0 W if currently non-zero."""
+        if cur_set <= 0.0:
+            return
+        try:
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {ATTR_ENTITY_ID: power_control_entity, "value": 0},
+                blocking=False,
+            )
+        except HomeAssistantError as err:
+            LOGGER.warning("Failed to stop battery power on %s: %s", power_control_entity, err)
+        self._last_battery_adjustment = now_utc
+
+    def _compute_battery_signed_power(
+        self,
+        *,
+        cur_mode: str,
+        cur_set: float,
+    ) -> float:
+        """Compute current signed battery power (negative = charging, positive = discharging)."""
+        charge_sensor = self.resolve_battery_charge_power_sensor()
+        discharge_sensor = self.resolve_battery_discharge_power_sensor()
+
+        real_charge: float | None = self._read_entity_watts(charge_sensor) if charge_sensor else None
+        real_discharge: float | None = self._read_entity_watts(discharge_sensor) if discharge_sensor else None
+
+        if real_charge is None or real_discharge is None:
+            signed_power = self._read_battery_signed_power()
+            real_charge = max(0.0, -signed_power)
+            real_discharge = max(0.0, signed_power)
+            if real_charge <= 10.0 and real_discharge <= 10.0 and cur_set > 0.0:
+                real_charge = cur_set if cur_mode == "charge" else 0.0
+                real_discharge = cur_set if cur_mode == "discharge" else 0.0
+
+        net_bat_power = abs(real_discharge or 0.0) - abs(real_charge or 0.0)
+        return net_bat_power if abs(net_bat_power) > 10.0 else 0.0
+
+    def _select_battery_target_mode(
+        self,
+        *,
+        raw_target: float,
+        cur_mode: str,
+        cur_set: float,
+        soc: float,
+        min_soc: float,
+        max_soc: float,
+    ) -> str:
+        """Select desired battery mode using asymmetric hysteresis around start/stop thresholds."""
+        charge_threshold = (
+            BATTERY_CONTROL_STOP_POWER
+            if cur_mode == "charge" and cur_set > 0.0
+            else (BATTERY_CONTROL_MIN_POWER + BATTERY_CONTROL_PUFFER_CHARGE)
+        )
+        discharge_threshold = (
+            BATTERY_CONTROL_STOP_POWER
+            if cur_mode == "discharge" and cur_set > 0.0
+            else (BATTERY_CONTROL_MIN_POWER + BATTERY_CONTROL_PUFFER_DISCHARGE)
+        )
+
+        if raw_target < -charge_threshold and soc < max_soc:
+            return "charge"
+        if raw_target > discharge_threshold and soc > min_soc and not self._battery_lock_active:
+            return "discharge"
+        return "stop"
+
     async def _async_update_battery_power(
         self,
         *,
         now_utc: datetime,
         grid_raw: float,
         battery_soc: float | None,
+        grid_control: float | None = None,
     ) -> None:
         """Dynamically regulate home battery charge/discharge to achieve zero grid export/import."""
         if not self.master_control_enabled or not self.battery_control_enabled:
@@ -1332,54 +1422,90 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         except ValueError, TypeError:
             cur_set = 0.0
 
-        charge_sensor = self.resolve_battery_charge_power_sensor()
-        discharge_sensor = self.resolve_battery_discharge_power_sensor()
+        # Anti-flapping lock: hold battery at 0 W until the lock expires.
+        if self._battery_flap_lock_until is not None:
+            if now_utc < self._battery_flap_lock_until:
+                self._battery_target_power = 0.0
+                self._battery_target_mode = "stop"
+                await self._async_stop_battery_power(power_control_entity, cur_set=cur_set, now_utc=now_utc)
+                return
+            self._battery_flap_lock_until = None
+            self.record_trace(
+                category="battery",
+                action="Speicher-Pendelschutz aufgehoben",
+                reason="Sperrzeit abgelaufen, Regelung wieder aktiv",
+                target=power_control_entity,
+                value="unlocked",
+            )
 
-        real_charge: float | None = self._read_entity_watts(charge_sensor) if charge_sensor else None
-        real_discharge: float | None = self._read_entity_watts(discharge_sensor) if discharge_sensor else None
-
-        if real_charge is None or real_discharge is None:
-            signed_power = self._read_battery_signed_power()
-            real_charge = max(0.0, -signed_power)
-            real_discharge = max(0.0, signed_power)
-            if real_charge <= 10.0 and real_discharge <= 10.0 and cur_set > 0.0:
-                real_charge = cur_set if cur_mode == "charge" else 0.0
-                real_discharge = cur_set if cur_mode == "discharge" else 0.0
-
-        real_charge = abs(real_charge or 0.0)
-        real_discharge = abs(real_discharge or 0.0)
-
-        if real_charge > 10.0:
-            cur_bat_signed = -real_charge
-        elif real_discharge > 10.0:
-            cur_bat_signed = real_discharge
-        else:
-            cur_bat_signed = 0.0
-
-        raw_target = cur_bat_signed + grid_raw
+        effective_grid = grid_control if grid_control is not None else grid_raw
+        cur_bat_signed = self._compute_battery_signed_power(cur_mode=cur_mode, cur_set=cur_set)
+        raw_target = cur_bat_signed + effective_grid
 
         min_soc_entity = self.resolve_battery_min_soc_number()
         min_soc = self._read_entity_watts(min_soc_entity) if min_soc_entity else BATTERY_DEFAULT_MIN_SOC
-        if min_soc is None:
-            min_soc = BATTERY_DEFAULT_MIN_SOC
+        min_soc = BATTERY_DEFAULT_MIN_SOC if min_soc is None else min_soc
 
         max_soc_entity = self.resolve_battery_max_soc_number()
         max_soc = self._read_entity_watts(max_soc_entity) if max_soc_entity else BATTERY_DEFAULT_MAX_SOC
-        if max_soc is None:
-            max_soc = BATTERY_DEFAULT_MAX_SOC
+        max_soc = BATTERY_DEFAULT_MAX_SOC if max_soc is None else max_soc
 
         soc = battery_soc if battery_soc is not None else 50.0
+        target_mode = self._select_battery_target_mode(
+            raw_target=raw_target,
+            cur_mode=cur_mode,
+            cur_set=cur_set,
+            soc=soc,
+            min_soc=min_soc,
+            max_soc=max_soc,
+        )
 
-        if raw_target < -(BATTERY_CONTROL_MIN_POWER + BATTERY_CONTROL_PUFFER_CHARGE) and soc < max_soc:
-            target_mode = "charge"
-        elif (
-            raw_target > (BATTERY_CONTROL_MIN_POWER + BATTERY_CONTROL_PUFFER_DISCHARGE)
-            and soc > min_soc
-            and not self._battery_lock_active
-        ):
-            target_mode = "discharge"
-        else:
-            target_mode = "stop"
+        # Direction-reversal cooldown & anti-flapping protection (charge <-> discharge).
+        stop_reason = "Leistungsbedarf unter Schwelle oder Entladesperre aktiv"
+        is_direction_reversal = (
+            target_mode in ("charge", "discharge")
+            and self._last_battery_active_mode in ("charge", "discharge")
+            and target_mode != self._last_battery_active_mode
+        )
+        if is_direction_reversal:
+            since_switch = (
+                (now_utc - self._last_battery_mode_switch).total_seconds()
+                if self._last_battery_mode_switch is not None
+                else BATTERY_CONTROL_MODE_SWITCH_COOLDOWN_SECONDS
+            )
+            if since_switch < BATTERY_CONTROL_MODE_SWITCH_COOLDOWN_SECONDS:
+                remaining = round(BATTERY_CONTROL_MODE_SWITCH_COOLDOWN_SECONDS - since_switch)
+                target_mode = "stop"
+                stop_reason = f"Richtungswechsel-Sperre aktiv (noch {remaining}s Cooldown)"
+            else:
+                cutoff = now_utc - timedelta(seconds=BATTERY_CONTROL_FLAP_WINDOW_SECONDS)
+                self._battery_mode_switch_timestamps = [
+                    ts for ts in self._battery_mode_switch_timestamps if ts >= cutoff
+                ]
+                if len(self._battery_mode_switch_timestamps) + 1 >= BATTERY_CONTROL_FLAP_MAX_SWITCHES:
+                    self._battery_flap_lock_until = now_utc + timedelta(seconds=BATTERY_CONTROL_FLAP_LOCK_SECONDS)
+                    self._battery_mode_switch_timestamps.clear()
+                    self._battery_target_power = 0.0
+                    self._battery_target_mode = "stop"
+                    await self._async_stop_battery_power(power_control_entity, cur_set=cur_set, now_utc=now_utc)
+                    lock_minutes = round(BATTERY_CONTROL_FLAP_LOCK_SECONDS / 60.0)
+                    LOGGER.warning(
+                        "Battery anti-flapping lock activated for %d min after %d direction reversals",
+                        lock_minutes,
+                        BATTERY_CONTROL_FLAP_MAX_SWITCHES,
+                    )
+                    self.record_trace(
+                        category="battery",
+                        action=f"Speicher-Pendelschutz aktiviert ({lock_minutes} Min)",
+                        reason=(
+                            f"Zu häufige Richtungswechsel ({BATTERY_CONTROL_FLAP_MAX_SWITCHES}x in "
+                            f"{round(BATTERY_CONTROL_FLAP_WINDOW_SECONDS / 60.0)} Min)"
+                        ),
+                        target=power_control_entity,
+                        value="0 W",
+                        details={"raw_target": round(raw_target, 1), "cur_set": cur_set},
+                    )
+                    return
 
         max_charge = self._get_number_max(power_control_entity, default=BATTERY_DEFAULT_MAX_CHARGE)
         max_discharge = self._get_number_max_discharge(power_control_entity, default=BATTERY_DEFAULT_MAX_DISCHARGE)
@@ -1396,33 +1522,24 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
 
         if target_mode == "stop":
             if cur_set > 0.0:
-                try:
-                    await self.hass.services.async_call(
-                        "number",
-                        "set_value",
-                        {ATTR_ENTITY_ID: power_control_entity, "value": 0},
-                        blocking=False,
-                    )
-                except HomeAssistantError as err:
-                    LOGGER.warning("Failed to stop battery power on %s: %s", power_control_entity, err)
+                await self._async_stop_battery_power(power_control_entity, cur_set=cur_set, now_utc=now_utc)
                 self.record_trace(
                     category="battery",
                     action="Speicherleistung gestoppt (0 W)",
-                    reason="Leistungsbedarf unter Schwelle oder Entladesperre aktiv",
+                    reason=stop_reason,
                     target=power_control_entity,
                     value="0 W",
                     details={"raw_target": round(raw_target, 1), "cur_set": cur_set},
                 )
-                self._last_battery_adjustment = now_utc
             return
 
         should_adjust = False
         reason = ""
 
-        if abs(grid_raw) > BATTERY_CONTROL_DEADBAND:
+        if abs(effective_grid) > BATTERY_CONTROL_DEADBAND:
             if abs(target_power - cur_set) >= BATTERY_CONTROL_MIN_CHANGE or cur_mode != target_mode:
                 should_adjust = True
-                reason = f"Delta-Regelung: Netz ({grid_raw:+.0f} W) > Totzone (±{BATTERY_CONTROL_DEADBAND:.0f} W)"
+                reason = f"Delta-Regelung: Netz ({effective_grid:+.0f} W) > Totzone (±{BATTERY_CONTROL_DEADBAND:.0f} W)"
         else:
             elapsed = (
                 (now_utc - self._last_battery_adjustment).total_seconds()
@@ -1433,7 +1550,7 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
                 abs(target_power - cur_set) >= 5.0 or cur_mode != target_mode
             ):
                 should_adjust = True
-                reason = f"Totzonen-Feinabgleich (nach {elapsed:.0f}s, Netz: {grid_raw:+.0f} W)"
+                reason = f"Totzonen-Feinabgleich (nach {elapsed:.0f}s, Netz: {effective_grid:+.0f} W)"
 
         if should_adjust:
             if cur_mode != target_mode:
@@ -1459,6 +1576,13 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
             except HomeAssistantError as err:
                 LOGGER.warning("Failed to set battery power to %s W on %s: %s", target_power, power_control_entity, err)
 
+            if is_direction_reversal:
+                self._battery_mode_switch_timestamps.append(now_utc)
+                self._last_battery_mode_switch = now_utc
+            elif self._last_battery_active_mode is None:
+                self._last_battery_mode_switch = now_utc
+            self._last_battery_active_mode = target_mode
+
             self._last_battery_adjustment = now_utc
             self.record_trace(
                 category="battery",
@@ -1468,7 +1592,7 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
                 value=f"{target_power:.0f} W",
                 details={
                     "raw_target_watts": round(raw_target, 1),
-                    "grid_watts": round(grid_raw, 1),
+                    "grid_watts": round(effective_grid, 1),
                     "target_mode": target_mode,
                     "previous_set_watts": cur_set,
                 },
@@ -1489,6 +1613,8 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
     async def async_set_battery_control_enabled(self, *, enabled: bool) -> None:
         """Enable or disable home battery zero-feed-in / zero-import power regulation."""
         self.battery_control_enabled = enabled
+        self._battery_flap_lock_until = None
+        self._battery_mode_switch_timestamps.clear()
         self.record_trace(
             category="battery",
             action="Speicher-Regelung aktiviert" if enabled else "Speicher-Regelung deaktiviert",

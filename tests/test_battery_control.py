@@ -1,8 +1,8 @@
 """Tests for the active home battery regulation and master control switches."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from homeassistant.components.number import ATTR_VALUE, DOMAIN as NUMBER_DOMAIN, SERVICE_SET_VALUE
 from homeassistant.components.select import ATTR_OPTION, DOMAIN as SELECT_DOMAIN, SERVICE_SELECT_OPTION
@@ -219,3 +219,162 @@ async def test_master_control_disabled_prevents_actuator_calls(
 
     # No calls sent
     assert len(calls) == 0
+
+
+async def test_battery_stop_hysteresis_prevents_bounce(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Active discharge stays engaged above stop threshold instead of bouncing at start threshold."""
+    coordinator = init_integration.runtime_data.coordinator
+
+    flow_select = "select.anker_solix_solarbank_max_ac_345_leistungsfluss"
+    power_number = "number.anker_solix_solarbank_max_ac_345_leistungssteuerung"
+    charge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieladeleistung"
+    discharge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieentladeleistung"
+
+    hass.states.async_set(flow_select, "discharge")
+    hass.states.async_set(power_number, "85", {"max": 3200, "max_discharge_power": 3000})
+    hass.states.async_set(charge_sensor, "0")
+    hass.states.async_set(discharge_sensor, "85")
+
+    power_calls: list[ServiceCall] = []
+
+    async def mock_power_call(call: ServiceCall) -> None:
+        power_calls.append(call)
+        hass.states.async_set(power_number, str(call.data[ATTR_VALUE]), {"max": 3200, "max_discharge_power": 3000})
+
+    hass.services.async_register(NUMBER_DOMAIN, SERVICE_SET_VALUE, mock_power_call)
+
+    now_utc = datetime(2026, 11, 1, 16, 0, 0, tzinfo=UTC)
+    # raw_target = 85 + 5 = 90 W: below start threshold (95 W) but above stop threshold (40 W) -> must NOT stop!
+    await coordinator._async_update_battery_power(now_utc=now_utc, grid_raw=5.0, battery_soc=50.0)  # noqa: SLF001
+    assert coordinator._battery_target_mode == "discharge"  # noqa: SLF001
+    assert all(c.data.get(ATTR_VALUE) != 0 for c in power_calls)
+
+    # raw_target = 85 - 50 = 35 W <= 40 W stop threshold -> stops cleanly to 0 W
+    await coordinator._async_update_battery_power(  # noqa: SLF001
+        now_utc=now_utc + timedelta(seconds=10), grid_raw=-50.0, battery_soc=50.0
+    )
+    assert coordinator._battery_target_mode == "stop"  # noqa: SLF001
+    assert any(c.data.get(ATTR_VALUE) == 0 for c in power_calls)
+
+
+async def test_battery_direction_switch_cooldown(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Opposite-direction switch is held at 0 W during cooldown and allowed once cooldown expires."""
+    coordinator = init_integration.runtime_data.coordinator
+
+    flow_select = "select.anker_solix_solarbank_max_ac_345_leistungsfluss"
+    power_number = "number.anker_solix_solarbank_max_ac_345_leistungssteuerung"
+    charge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieladeleistung"
+    discharge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieentladeleistung"
+
+    hass.states.async_set(flow_select, "discharge")
+    hass.states.async_set(power_number, "0", {"max": 3200, "max_discharge_power": 3000})
+    hass.states.async_set(charge_sensor, "0")
+    hass.states.async_set(discharge_sensor, "0")
+
+    flow_calls: list[ServiceCall] = []
+    power_calls: list[ServiceCall] = []
+
+    async def mock_flow_call(call: ServiceCall) -> None:
+        flow_calls.append(call)
+        hass.states.async_set(flow_select, call.data[ATTR_OPTION])
+
+    async def mock_power_call(call: ServiceCall) -> None:
+        power_calls.append(call)
+        hass.states.async_set(power_number, str(call.data[ATTR_VALUE]), {"max": 3200, "max_discharge_power": 3000})
+
+    hass.services.async_register(SELECT_DOMAIN, SERVICE_SELECT_OPTION, mock_flow_call)
+    hass.services.async_register(NUMBER_DOMAIN, SERVICE_SET_VALUE, mock_power_call)
+
+    t0 = datetime(2026, 11, 1, 16, 0, 0, tzinfo=UTC)
+    # 1. Start charging on -300 W surplus
+    await coordinator._async_update_battery_power(now_utc=t0, grid_raw=-300.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_target_mode == "charge"  # noqa: SLF001
+    assert flow_calls[-1].data[ATTR_OPTION] == "charge"
+
+    # 2. 20s later, grid swings to +300 W import -> cooldown blocks immediate flip to discharge, stops to 0 W
+    hass.states.async_set(charge_sensor, "280")
+    await coordinator._async_update_battery_power(now_utc=t0 + timedelta(seconds=20), grid_raw=500.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_target_mode == "stop"  # noqa: SLF001
+    assert power_calls[-1].data[ATTR_VALUE] == 0
+    assert len(flow_calls) == 1
+
+    # 3. 65s after t0, cooldown expired -> reversal to discharge is now permitted
+    hass.states.async_set(charge_sensor, "0")
+    await coordinator._async_update_battery_power(now_utc=t0 + timedelta(seconds=65), grid_raw=300.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_target_mode == "discharge"  # noqa: SLF001
+    assert flow_calls[-1].data[ATTR_OPTION] == "discharge"
+
+
+async def test_battery_anti_flapping_lock_and_recovery(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Repeated charge/discharge reversals trigger a temporary 10-minute anti-flapping lock."""
+    coordinator = init_integration.runtime_data.coordinator
+
+    flow_select = "select.anker_solix_solarbank_max_ac_345_leistungsfluss"
+    power_number = "number.anker_solix_solarbank_max_ac_345_leistungssteuerung"
+    charge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieladeleistung"
+    discharge_sensor = "sensor.anker_solix_solarbank_max_ac_345_batterieentladeleistung"
+
+    hass.states.async_set(flow_select, "discharge")
+    hass.states.async_set(power_number, "0", {"max": 3200, "max_discharge_power": 3000})
+    hass.states.async_set(charge_sensor, "0")
+    hass.states.async_set(discharge_sensor, "0")
+
+    flow_calls: list[ServiceCall] = []
+
+    async def mock_flow_call(call: ServiceCall) -> None:
+        flow_calls.append(call)
+        hass.states.async_set(flow_select, call.data[ATTR_OPTION])
+
+    async def mock_power_call(call: ServiceCall) -> None:
+        hass.states.async_set(power_number, str(call.data[ATTR_VALUE]), {"max": 3200, "max_discharge_power": 3000})
+
+    hass.services.async_register(SELECT_DOMAIN, SERVICE_SELECT_OPTION, mock_flow_call)
+    hass.services.async_register(NUMBER_DOMAIN, SERVICE_SET_VALUE, mock_power_call)
+
+    t = datetime(2026, 11, 1, 16, 0, 0, tzinfo=UTC)
+    # Initial charge (not a reversal)
+    await coordinator._async_update_battery_power(now_utc=t, grid_raw=-300.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_target_mode == "charge"  # noqa: SLF001
+
+    # 3 reversals spaced 70s apart: discharge (1), charge (2), discharge (3)
+    for grid_val, expected_mode in ((300.0, "discharge"), (-300.0, "charge"), (300.0, "discharge")):
+        t += timedelta(seconds=70)
+        hass.states.async_set(charge_sensor, "0")
+        hass.states.async_set(discharge_sensor, "0")
+        await coordinator._async_update_battery_power(now_utc=t, grid_raw=grid_val, battery_soc=50.0)  # noqa: SLF001
+        await hass.async_block_till_done()
+        assert coordinator._battery_target_mode == expected_mode  # noqa: SLF001
+
+    # 4th reversal within 15 min -> triggers anti-flapping lock (10 min)
+    t += timedelta(seconds=70)
+    await coordinator._async_update_battery_power(now_utc=t, grid_raw=-300.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_flap_lock_until is not None  # noqa: SLF001
+    assert coordinator._battery_target_mode == "stop"  # noqa: SLF001
+    assert coordinator._battery_target_power == 0.0  # noqa: SLF001
+
+    # 5 minutes later: still locked even on strong demand
+    flow_count_locked = len(flow_calls)
+    await coordinator._async_update_battery_power(now_utc=t + timedelta(minutes=5), grid_raw=800.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_target_mode == "stop"  # noqa: SLF001
+    assert len(flow_calls) == flow_count_locked
+
+    # 11 minutes later: lock expired -> resumes normal regulation
+    await coordinator._async_update_battery_power(now_utc=t + timedelta(minutes=11), grid_raw=-400.0, battery_soc=50.0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert coordinator._battery_flap_lock_until is None  # noqa: SLF001
+    assert coordinator._battery_target_mode == "charge"  # noqa: SLF001
