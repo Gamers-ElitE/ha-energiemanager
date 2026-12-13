@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/Gamers-ElitE/ha-energiemanager/compare/v0.1.5...v0.1.6) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ev:** prevent telemetry polling from waking idle vehicle or running when disabled ([288584d](https://github.com/Gamers-ElitE/ha-energiemanager/commit/288584dd5653e72eb3ce84bbefd43fe147b0dd8e))
+
 ## [0.1.5](https://github.com/Gamers-ElitE/ha-energiemanager/compare/v0.1.4...v0.1.5) (2026-12-04)
 
 
