@@ -938,6 +938,7 @@ async def test_ev_fast_charge_auto_stops_when_vehicle_ends_charging(
     coord = init_integration.runtime_data.coordinator
     coord.charging_mode = CHARGING_MODE_FAST
     coord._ev_charging_active = True  # noqa: SLF001
+    coord._ev_zero_power_since = None  # noqa: SLF001
 
     t0 = datetime(2026, 12, 13, 6, 0, 0, tzinfo=UTC)
     assert coord._check_ev_idle_stop(now_utc=t0, ev_power=0.0) is False  # noqa: SLF001

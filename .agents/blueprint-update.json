@@ -1,0 +1,33 @@
+{
+  "reviewed": "f6a65daca3ae973570d289d5c2a3274bc4e946f1",
+  "identity": {
+    "domain": "sam_energiemanager",
+    "title": "Energiemanager",
+    "prefix": "Energiemanager",
+    "owner": "Gamers-ElitE",
+    "repository": "ha-energiemanager",
+    "author": "Sam @Gamers-ElitE"
+  },
+  "skipped": [
+    "agents-md-codex-limit",
+    "readme-seals",
+    "side-by-side-instances",
+    "built-on-topic",
+    "marketplace-only",
+    "local-bootstrap-in-hook",
+    "user-docs-mapping",
+    "release-notes-sections",
+    "decision-records",
+    "translation-test",
+    "readme-marketplace-markers",
+    "release-zip-asset",
+    "test-timeout",
+    "ha-environments",
+    "root-gitignore",
+    "squash-pull-requests",
+    "repository-settings",
+    "mise-project-tools",
+    "codeql-port-probe-alert",
+    "project-owned-ignores"
+  ]
+}
