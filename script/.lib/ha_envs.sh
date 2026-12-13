@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ha_envs.sh: Home Assistant environments side by side (script/ha-env, bootstrap); source after output.sh.
 # What they do: docs/development/CUSTOMIZATION.md, "Testing against a newer Home Assistant".
 
@@ -112,7 +112,7 @@ ha_envs_install() {
         uv pip install --requirement requirements_dev.txt || exit 1
 
         log_header "Installing test dependencies"
-        # requirements_test.txt pins the plugin release of the minimum version; another version needs its own.
+        # The pin in requirements_test.txt fits one release, often newer than the minimum; another needs its own.
         if [[ -n $pinned && $pinned != "$version" ]]; then
             printf 'pytest-homeassistant==%s\n' "$version" >"$tmp/override.txt" || exit 1
             if ! uv pip install --requirement requirements_test.txt --override "$tmp/override.txt"; then
@@ -245,7 +245,7 @@ ha_envs_remove() {
 
 # Delete every version no slot points at, unfinished builds included, then every downloaded Python no venv uses.
 ha_envs_prune() {
-    local root dir link target
+    local root dir link target unused build
     root="$(ha_venv_preferred_path)"
     local -A keep=()
     for link in "$root"/slots/*; do
@@ -259,8 +259,8 @@ ha_envs_prune() {
         rm -rf "$dir"
     done
     [[ -d $(ha_envs_python_dir) ]] || return 0
-    UV_PYTHON_INSTALL_DIR="$(ha_envs_python_dir)" uv python list --only-installed --python-preference only-managed \
-        --output-format json 2>/dev/null | python3 -c '
+    unused=$(UV_PYTHON_INSTALL_DIR="$(ha_envs_python_dir)" uv python list --only-installed \
+        --python-preference only-managed --output-format json 2>/dev/null | python3 -c '
 import json, os, sys
 homes = set()
 for name in os.listdir(sys.argv[1]) if os.path.isdir(sys.argv[1]) else ():
@@ -276,11 +276,23 @@ except ValueError:
 for build in builds:
     if os.path.realpath(os.path.dirname(build["path"])) not in homes:
         print(build["key"])
-' "$root/versions" | while read -r build; do
+' "$root/versions")
+    while read -r build; do
+        [[ -n $build ]] || continue
         log_step "Removing the unused Python $build"
         uv python uninstall --quiet --install-dir "$(ha_envs_python_dir)" "$build"
-    done
+    done <<<"$unused"
     return 0
+}
+
+# Drop a venv root that is a symlink with no target, as a checkout bootstrapped in the dev container leaves behind on
+# the host. `mkdir -p` does not get past such a link, so bootstrap stops before it builds anything.
+ha_envs_drop_dead_root() {
+    local root
+    root="$(ha_venv_preferred_path)"
+    [[ -L $root && ! -e $root ]] || return 0
+    log_warning "Removing $root: it links to $(readlink "$root"), which does not exist here"
+    rm -f "$root"
 }
 
 # Clear a venv root that still holds the single venv of the old layout; the slots are rebuilt from scratch.
@@ -325,17 +337,55 @@ ha_envs_prepare_config() {
     cp config/.HA_VERSION "$dir/.HA_VERSION"
 }
 
+# ha_envs_backup_taken DIR SUFFIX ITEM... — whether any ITEM already has a backup named with SUFFIX in DIR.
+ha_envs_backup_taken() {
+    local dir="$1" suffix="$2" item
+    shift 2
+    for item; do
+        [[ -e $dir/$item.$suffix || -L $dir/$item.$suffix ]] && return 0
+    done
+    return 1
+}
+
 # ha_envs_guard_config DIR VERSION — move aside what a newer Home Assistant than VERSION migrated in DIR.
 ha_envs_guard_config() {
-    local dir="$1" version="$2" ran item
+    local dir="$1" version="$2" ran item suffix count=1
+    local items=(.storage home-assistant_v2.db home-assistant_v2.db-shm home-assistant_v2.db-wal)
     [[ -f $dir/.HA_VERSION ]] || return 0
     ran=$(<"$dir/.HA_VERSION")
     ha_version_newer "$ran" "$version" || return 0
     log_warning "$dir was last run by Home Assistant $ran, newer than $version — moving its state aside"
-    for item in .storage home-assistant_v2.db home-assistant_v2.db-shm home-assistant_v2.db-wal; do
-        [[ -e $dir/$item ]] && mv "$dir/$item" "$dir/$item.$ran.bak"
+    # One suffix free for every item: mv would put .storage inside an existing backup of it and overwrite a database.
+    suffix="$ran.bak"
+    while ha_envs_backup_taken "$dir" "$suffix" "${items[@]}"; do
+        suffix="$ran.$((++count)).bak"
+    done
+    for item in "${items[@]}"; do
+        [[ -e $dir/$item ]] && mv "$dir/$item" "$dir/$item.$suffix"
     done
     return 0
+}
+
+# Stop when the activated venv holds a Home Assistant older than hacs.json's minimum; call after activate_venv.
+# A pre-release counts as its release train, a venv that records no version passes.
+ha_envs_require_minimum() {
+    local venv="${VIRTUAL_ENV:-}" installed minimum have want slot fix
+    installed=$(cat "$venv/current/.ha-version" 2>/dev/null || cat "$venv/.ha-version" 2>/dev/null) || return 0
+    minimum=$(hacs_min_ha_version 2>/dev/null) || return 0
+    have=$installed want=$minimum
+    if ha_version_is_prerelease "$installed"; then
+        have=$(ha_release_train "$installed") want=$(ha_release_train "$minimum")
+    fi
+    ha_version_newer "$want" "$have" || return 0
+    slot=$(ha_current_slot)
+    case "$slot" in
+    "") fix="script/setup/bootstrap" ;;
+    custom) fix="script/ha-env add custom <version>" ;;
+    *) fix="script/ha-env refresh $slot" ;;
+    esac
+    log_error "Home Assistant $installed is installed here, older than $minimum, the minimum in hacs.json — nothing was checked"
+    log_error "Run: $fix"
+    exit 1
 }
 
 # Print what is stale, without the network: a latest or beta not refreshed for a week, a minimum on another release
