@@ -63,6 +63,7 @@ from custom_components.sam_energiemanager.const import (
     DEFAULT_BATTERY_RESERVE_SOC,
     DEFAULT_ELECTRICITY_PRICE,
     DEFAULT_EV_POLL_INTERVAL_SECONDS,
+    DEFAULT_EV_SLOW_POLL_INTERVAL_SECONDS,
     DEFAULT_EV_WAKEUP_DELAY_SECONDS,
     DEFAULT_PRIORITY_ORDER,
     DEFAULT_TESLA_MAX_CURRENT,
@@ -77,6 +78,7 @@ from custom_components.sam_energiemanager.const import (
     DOMAIN,
     EMA_ALPHA,
     EV_CLOUD_HYSTERESIS_SECONDS,
+    EV_IDLE_STOP_SECONDS,
     EV_MIN_CURRENT_A,
     EV_MIN_SURPLUS_WATTS,
     EV_STOP_BELOW_CURRENT_A,
@@ -147,6 +149,7 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         self.ev_cloud_hysteresis_seconds: float = EV_CLOUD_HYSTERESIS_SECONDS
         self.ev_wakeup_delay_seconds: float = DEFAULT_EV_WAKEUP_DELAY_SECONDS
         self.ev_poll_interval_seconds: float = DEFAULT_EV_POLL_INTERVAL_SECONDS
+        self.ev_slow_poll_interval_seconds: float = DEFAULT_EV_SLOW_POLL_INTERVAL_SECONDS
         self.electricity_price: float = float(
             self.config_entry.options.get(CONF_ELECTRICITY_PRICE, DEFAULT_ELECTRICITY_PRICE)
         )
@@ -166,6 +169,7 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         self._battery_target_power: float = 0.0
         self._battery_target_mode: str = "stop"
         self._ev_low_surplus_since: datetime | None = None
+        self._ev_zero_power_since: datetime | None = None
         self._ev_charging_active: bool = False
         self._ev_target_amps: int = 0
         self._ev_fast_charge_target_amps: int | None = None
@@ -339,8 +343,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         pv_power = self._read_pv_power()
         battery_signed_power = self._read_battery_signed_power()
         battery_soc = self._read_float(CONF_BATTERY_SOC_SENSOR)
-        ev_power = self._read_float(CONF_EV_POWER_SENSOR, 0.0, as_watts=True) or 0.0
-        if ev_power <= 0.0 and self._read_bool(CONF_EV_CHARGING_SWITCH):
+        ev_power_raw = self._read_float(CONF_EV_POWER_SENSOR, as_watts=True)
+        ev_power = ev_power_raw if ev_power_raw is not None else 0.0
+        if ev_power_raw is None and self._read_bool(CONF_EV_CHARGING_SWITCH):
             ev_power = (self._read_float(CONF_EV_CURRENT_NUMBER, 0.0) or 0.0) * EV_VOLTAGE
         ev_soc = self._read_float(CONF_EV_SOC_SENSOR)
         ev_plugged = self._read_bool(CONF_EV_PLUGGED_BINARY_SENSOR, default=True)
@@ -508,7 +513,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
                 in_deadband=in_deadband,
             )
         else:
-            await self._async_poll_ev_telemetry(now_utc)
+            # Master control is disabled: never poll or wake the vehicle.
+            self._last_ev_poll_utc = None
+            self._ev_zero_power_since = None
 
         # E. EV Charging Session Tracking & Energy Split
         ev_solar_w, ev_grid_w, completed_session = self.session_tracker.update(
@@ -1058,11 +1065,13 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
                         self._ev_low_surplus_since = None
 
         if self._ev_charging_active and not was_charging:
+            self._ev_zero_power_since = None
             await self._async_trigger_ev_wakeup()
             await self._async_wait_for_ev_awake()
             await self._async_poll_ev_telemetry(now_utc, force=True)
 
-        await self._async_sync_ev_actuators(stop_on_off=fast_target_reached)
+        vehicle_stopped = self._check_ev_idle_stop(now_utc=now_utc, ev_power=ev_power)
+        await self._async_sync_ev_actuators(stop_on_off=fast_target_reached or vehicle_stopped)
         await self._async_poll_ev_telemetry(now_utc)
 
     async def _async_sync_battery_lock(self, *, ev_power: float = 0.0) -> None:
@@ -1606,6 +1615,9 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
     async def async_set_master_control_enabled(self, *, enabled: bool) -> None:
         """Enable or disable Energiemanager master automated control."""
         self.master_control_enabled = enabled
+        if not enabled:
+            self._last_ev_poll_utc = None
+            self._ev_zero_power_since = None
         self.record_trace(
             category="system",
             action="Gesamtsteuerung aktiviert" if enabled else "Gesamtsteuerung deaktiviert",
@@ -1705,19 +1717,73 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
 
         return None
 
+    def _check_ev_idle_stop(self, *, now_utc: datetime, ev_power: float) -> bool:
+        """Detect when the vehicle itself ended charging (e.g. reached its in-car SoC limit) at 0 W."""
+        if not self._ev_charging_active:
+            self._ev_zero_power_since = None
+            return False
+        if ev_power > 100.0:
+            self._ev_zero_power_since = None
+            return False
+        if self._ev_zero_power_since is None:
+            self._ev_zero_power_since = now_utc
+            return False
+        if (now_utc - self._ev_zero_power_since).total_seconds() < EV_IDLE_STOP_SECONDS:
+            return False
+        if self.charging_mode == CHARGING_MODE_FAST:
+            self.charging_mode = CHARGING_MODE_OFF
+            self._ev_charging_active = False
+            self._ev_target_amps = 0
+            self._ev_fast_charge_target_amps = None
+            self._ev_zero_power_since = None
+            self._ev_stop_reason = (
+                "Ladevorgang vom Fahrzeug beendet (0 W Ladeleistung — z. B. Fahrzeug-Ladelimit erreicht)"
+            )
+            self.record_trace(
+                category="ev",
+                action="Schnellladen beendet (Fahrzeug-Limit erreicht)",
+                reason=self._ev_stop_reason,
+                target="ev_charging",
+                value="off",
+            )
+            return True
+        return False
+
     def _is_ev_manually_charging(self) -> bool:
-        """Return True when the EV is plugged in, reachable, awake, and actively charging manually."""
+        """Return True when the EV is plugged in, reachable, awake, and actually drawing charging power."""
         ev_plugged = self._read_bool(CONF_EV_PLUGGED_BINARY_SENSOR, default=True)
         ev_ble_connected = self._read_bool(CONF_EV_BLE_CONNECTED_BINARY_SENSOR, default=True)
         if not (ev_plugged and ev_ble_connected and self._is_ev_awake()):
             return False
         ev_power = self._read_float(CONF_EV_POWER_SENSOR, 0.0, as_watts=True) or 0.0
-        return self._read_bool(CONF_EV_CHARGING_SWITCH) or ev_power > 100.0
+        return ev_power > 100.0
 
     async def _async_poll_ev_telemetry(self, now_utc: datetime, *, force: bool = False) -> None:
         """Periodically refresh Tesla BLE telemetry during active charging without keeping it awake when idle."""
+        # Never poll when master control is disabled
+        if not self.master_control_enabled:
+            self._last_ev_poll_utc = None
+            return
+
+        # Never wake a sleeping vehicle via periodic telemetry polling
+        awake_entity = self.resolve_ev_awake_entity()
+        awake_state = self.hass.states.get(awake_entity) if awake_entity else None
+        if not force and awake_state is not None and awake_state.state.lower() in ("off", "false", "0"):
+            self._last_ev_poll_utc = None
+            return
+
         # Never poll when vehicle is idle / not actively charging (to prevent phantom drain & preserve deep sleep)
         if not self._ev_charging_active and not force and not self._is_ev_manually_charging():
+            self._last_ev_poll_utc = None
+            return
+
+        # Stop polling if charging has drawn 0 W past the startup grace period (e.g. car stopped at its own limit)
+        if (
+            not force
+            and self._ev_charging_active
+            and self._ev_zero_power_since is not None
+            and (now_utc - self._ev_zero_power_since).total_seconds() >= EV_IDLE_STOP_SECONDS
+        ):
             self._last_ev_poll_utc = None
             return
 
@@ -1725,9 +1791,13 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
         if not button_id or self.hass.states.get(button_id) is None:
             return
 
+        # Fast interval (30s) only during active PV surplus regulation; slow interval (180s) otherwise.
+        is_pv_surplus_active = self._ev_charging_active and self.charging_mode == CHARGING_MODE_PV_SURPLUS
+        poll_interval = self.ev_poll_interval_seconds if is_pv_surplus_active else self.ev_slow_poll_interval_seconds
+
         if not force and self._last_ev_poll_utc is not None:
             elapsed = (now_utc - self._last_ev_poll_utc).total_seconds()
-            if elapsed < self.ev_poll_interval_seconds:
+            if elapsed < poll_interval:
                 return
 
         self._last_ev_poll_utc = now_utc
@@ -1744,10 +1814,10 @@ class EnergiemanagerDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]])
                     action="Tesla BLE Telemetrie aktualisiert",
                     reason="Startabfrage nach Aufwachen"
                     if force
-                    else f"Zyklische Abfrage während Ladevorgang ({self.ev_poll_interval_seconds:.0f}s Intervall)",
+                    else f"Zyklische Abfrage während Ladevorgang ({poll_interval:.0f}s Intervall)",
                     target=button_id,
                     value="press",
-                    details={"interval_seconds": self.ev_poll_interval_seconds},
+                    details={"interval_seconds": poll_interval},
                 )
         except HomeAssistantError as err:
             LOGGER.warning("Konnte Tesla BLE Update-Button %s nicht auslösen: %s", button_id, err)

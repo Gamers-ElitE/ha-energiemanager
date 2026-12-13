@@ -886,3 +886,117 @@ async def test_stale_ev_power_ignored_when_unplugged_or_asleep(
 
     assert hass.states.get("sensor.energiemanager_ev_charging_power").state == "2300.0"
     assert hass.states.get("binary_sensor.energiemanager_battery_discharge_lock_active").state == "on"
+
+
+async def test_ev_polling_stops_on_zero_watts_or_master_disabled(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Stale charger switch at 0 W or disabled master control must never poll BLE."""
+    coord = init_integration.runtime_data.coordinator
+    press_calls: list[str] = []
+
+    async def _handle_press(call: ServiceCall) -> None:
+        entity_ids = call.data.get(ATTR_ENTITY_ID, [])
+        if isinstance(entity_ids, str):
+            press_calls.append(entity_ids)
+        else:
+            press_calls.extend(entity_ids)
+
+    hass.services.async_register("button", "press", _handle_press)
+    hass.states.async_set("button.tesla_force_update_env", "unknown")
+    hass.states.async_set("binary_sensor.tesla_plugged", "on")
+    hass.states.async_set("binary_sensor.tesla_ble_connected", "on")
+    hass.states.async_set("binary_sensor.tesla_awake", "on")
+    hass.states.async_set("number.tesla_charging_amps", "13")
+
+    # Car stopped at its own 50% limit: power sensor is 0 W, even though charger switch is still 'on'
+    coord.charging_mode = CHARGING_MODE_OFF
+    coord._ev_charging_active = False  # noqa: SLF001
+    hass.states.async_set("switch.tesla_charger", "on")
+    hass.states.async_set("sensor.tesla_charging_power", "0")
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.energiemanager_ev_charging_power").state == "0.0"
+    assert "button.tesla_force_update_env" not in press_calls
+
+    # Master control disabled: must never poll even if car is actively drawing 2300 W
+    coord.master_control_enabled = False
+    hass.states.async_set("sensor.tesla_charging_power", "2300")
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+
+    assert "button.tesla_force_update_env" not in press_calls
+
+
+async def test_ev_fast_charge_auto_stops_when_vehicle_ends_charging(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Fast charge ends cleanly when vehicle stops drawing power past the idle grace period."""
+    coord = init_integration.runtime_data.coordinator
+    coord.charging_mode = CHARGING_MODE_FAST
+    coord._ev_charging_active = True  # noqa: SLF001
+
+    t0 = datetime(2026, 12, 13, 6, 0, 0, tzinfo=UTC)
+    assert coord._check_ev_idle_stop(now_utc=t0, ev_power=0.0) is False  # noqa: SLF001
+    assert coord.charging_mode == CHARGING_MODE_FAST
+
+    # After 2 minutes (still within 180s grace period): still active
+    assert coord._check_ev_idle_stop(now_utc=t0 + timedelta(seconds=120), ev_power=0.0) is False  # noqa: SLF001
+    assert coord.charging_mode == CHARGING_MODE_FAST
+
+    # After 3 minutes at 0 W: recognized as stopped by vehicle -> switches to OFF
+    assert coord._check_ev_idle_stop(now_utc=t0 + timedelta(seconds=185), ev_power=0.0) is True  # noqa: SLF001
+    assert coord.charging_mode == CHARGING_MODE_OFF
+    assert coord._ev_charging_active is False  # noqa: SLF001
+
+
+async def test_ev_slow_poll_interval_and_sleep_protection(
+    init_integration: MockConfigEntry,
+    hass: HomeAssistant,
+) -> None:
+    """Non-PV charging polls at the slow 180s interval and never polls a sleeping vehicle."""
+    coord = init_integration.runtime_data.coordinator
+    press_calls: list[str] = []
+
+    async def _handle_press(call: ServiceCall) -> None:
+        entity_ids = call.data.get(ATTR_ENTITY_ID, [])
+        if isinstance(entity_ids, str):
+            press_calls.append(entity_ids)
+        else:
+            press_calls.extend(entity_ids)
+
+    hass.services.async_register("button", "press", _handle_press)
+    hass.states.async_set("button.tesla_force_update_env", "unknown")
+    hass.states.async_set("binary_sensor.tesla_plugged", "on")
+    hass.states.async_set("binary_sensor.tesla_ble_connected", "on")
+    hass.states.async_set("binary_sensor.tesla_awake", "on")
+    hass.states.async_set("sensor.tesla_charging_power", "2300")
+
+    coord.charging_mode = CHARGING_MODE_OFF
+    coord._ev_charging_active = False  # noqa: SLF001
+    coord._last_ev_poll_utc = None  # noqa: SLF001
+
+    t0 = datetime(2026, 12, 13, 2, 0, 0, tzinfo=UTC)
+    await coord._async_poll_ev_telemetry(t0)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(press_calls) == 1
+
+    # 60s later: must NOT poll yet (slow interval is 180s outside PV surplus mode)
+    await coord._async_poll_ev_telemetry(t0 + timedelta(seconds=60))  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(press_calls) == 1
+
+    # 185s later: allowed to poll again
+    await coord._async_poll_ev_telemetry(t0 + timedelta(seconds=185))  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(press_calls) == 2
+
+    # If car is asleep, must NEVER poll even when _ev_charging_active is True
+    coord._ev_charging_active = True  # noqa: SLF001
+    hass.states.async_set("binary_sensor.tesla_awake", "off")
+    await coord._async_poll_ev_telemetry(t0 + timedelta(seconds=400))  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(press_calls) == 2
